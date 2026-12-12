@@ -1,6 +1,7 @@
 """Command line entry point.
 
-    protect   add a perturbation to a photo and save a protected PNG
+    protect   protect photos (every face, full resolution) and save protected PNGs
+    score     score AI edits (Gemini, ChatGPT, ...) against your face
     metrics   compare two images (original vs protected)
     demo      end-to-end smoke test on a synthetic image (no photos needed)
     fetch-lpips  pre-download the LPIPS trunk so nothing downloads mid-run
@@ -33,55 +34,159 @@ def _print_report(title: str, report: dict) -> None:
 
 
 # ---------------------------------------------------------------- commands
-def cmd_protect(args: argparse.Namespace) -> int:
-    """Protect one photo. Quality is measured against the *working-size* original,
-    because that is the image the attack actually sees (see docs 05: resolution policy)."""
-    from .protect.pgd_engine import PGDProtector
+def _collect_inputs(paths: list[str]) -> list[Path]:
+    """Files as given; folders expand to their images (not recursive), sorted."""
+    from .data import IMG_EXTS
 
-    device = resolve_device(args.device)
-    cfg = ProtectConfig(
-        eps=args.eps_255 / 255.0,
+    out: list[Path] = []
+    for p in map(Path, paths):
+        if p.is_dir():
+            out.extend(sorted(
+                f for f in p.iterdir()
+                if f.suffix.lower() in IMG_EXTS and not f.stem.endswith("_protected")
+            ))
+        elif p.is_file():
+            out.append(p)
+        else:
+            raise SystemExit(f"error: not found: {p}")
+    if not out:
+        raise SystemExit("error: no images found")
+    return out
+
+
+def _protect_config(args: argparse.Namespace, device: str) -> ProtectConfig:
+    """Preset values, then any flag the user typed on top."""
+    from .config import PRESETS, preset_config
+
+    size = args.size or (512 if device != "cpu" else 256)
+    explicit = dict(
+        eps=args.eps_255 / 255.0 if args.eps_255 is not None else None,
         steps=args.steps,
-        size=args.size,
-        seed=args.seed,
-        device=device,
         w_identity=args.w_identity,
         eot_k=args.eot_k,
-        latent_target=args.target,
     )
-    img = load_image(args.image)
-    print(f"input : {args.image}  {img.size[0]}x{img.size[1]}")
-    print(f"config: eps={args.eps_255}/255 steps={args.steps} size={args.size} device={device}")
-    if args.w_identity > 0:
-        print(f"        w_identity={args.w_identity} (needs a detectable face)")
-    if args.eot_k > 0:
-        print(f"        eot_k={args.eot_k} (EOT: gradients averaged over {args.eot_k} augmented views)")
-
-    protector = PGDProtector(cfg, verbose=not args.quiet)
-    result = protector(img)
-
-    out = Path(args.output) if args.output else Path(args.image).with_suffix("").with_name(
-        Path(args.image).stem + "_protected.png"
+    if args.preset:
+        return preset_config(args.preset, size=size, seed=args.seed, device=device,
+                             latent_target=args.target, **explicit)
+    base = {**PRESETS["invisible"]} if not args.whole_image else dict(
+        eps=4 / 255, steps=50, w_identity=0.0, eot_k=0
     )
-    save_png(result.image, out)
+    base.update({k: v for k, v in explicit.items() if v is not None})
+    return ProtectConfig(size=size, seed=args.seed, device=device, latent_target=args.target, **base)
 
-    info = result.info
-    print(f"\nlatent distance : {info['loss_start']:.4f} -> {info['loss_end']:.4f}")
-    if args.w_identity > 0:
-        hist = info["history"]
-        print(
-            f"identity cosine : {hist[0]['cos_id']:.4f} -> {hist[-1]['cos_id']:.4f} "
-            f"(lower = less recognisable as the same person)"
+
+def cmd_protect(args: argparse.Namespace) -> int:
+    """Protect one or more photos.
+
+    Default: every face is protected at close to native resolution and the
+    output has the same size as the input. `--whole-image` is the original
+    research path (whole photo at the working size, output at that size).
+    """
+    device = resolve_device(args.device)
+    cfg = _protect_config(args, device)
+    inputs = _collect_inputs(args.image)
+    if args.output and len(inputs) > 1 and Path(args.output).suffix:
+        raise SystemExit("error: with several inputs, -o must be a folder")
+
+    mode = "whole image (working size)" if args.whole_image else "faces, full resolution"
+    print(f"config: eps={cfg.eps_grey_levels}/255 steps={cfg.steps} size={cfg.size} "
+          f"w_identity={cfg.w_identity:g} eot_k={cfg.eot_k} device={device}")
+    print(f"mode  : {mode}" + (f", preset {args.preset}" if args.preset else ""))
+
+    failures = 0
+    for i, path in enumerate(inputs, 1):
+        if len(inputs) > 1:
+            print(f"\n[{i}/{len(inputs)}] {path}")
+        try:
+            _protect_one(path, args, cfg, device, len(inputs))
+        except (ValueError, RuntimeError) as exc:
+            failures += 1
+            print(f"error: {path}: {exc}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+def _output_path(path: Path, args: argparse.Namespace, n_inputs: int) -> Path:
+    name = path.stem + "_protected.png"
+    if not args.output:
+        return path.with_name(name)
+    out = Path(args.output)
+    if n_inputs == 1 and out.suffix:
+        return out
+    return out / name
+
+
+def _protect_one(path: Path, args: argparse.Namespace, cfg: ProtectConfig, device: str, n: int) -> None:
+    img = load_image(path)
+    print(f"input : {path}  {img.size[0]}x{img.size[1]}")
+    if args.whole_image:
+        from .protect.pgd_engine import PGDProtector
+
+        protector = PGDProtector(cfg, verbose=not args.quiet)
+        result = protector(img)
+        reference = protector.working_image(img)
+    else:
+        from .protect.face_region import FaceRegionProtector
+
+        protector = FaceRegionProtector(
+            cfg, context=args.context, max_faces=args.max_faces, verbose=not args.quiet,
+            progress=print,
         )
-    print(f"L-inf           : {info['linf_255']:.2f}/255 (budget {args.eps_255}/255)")
-    print(f"working size    : {info['working_size']}, {info['seconds']}s")
+        result = protector(img)
+        reference = img
+
+    out = save_png(result.image, _output_path(path, args, n))
+    info = result.info
+    if args.whole_image:
+        print(f"\nlatent distance : {info['loss_start']:.4f} -> {info['loss_end']:.4f}")
+        hist = info["history"]
+        if cfg.w_identity > 0 and hist and "cos_id" in hist[0]:
+            print(f"identity cosine : {hist[0]['cos_id']:.4f} -> {hist[-1]['cos_id']:.4f} "
+                  "(VAE proxy; lower = less recognisable)")
+        print(f"working size    : {info['working_size']}")
+    else:
+        print(f"\nfaces           : {info['faces_protected']} protected "
+              f"({info['faces_detected']} detected, {info['faces_skipped']} too small)")
+        if info["fallback"]:
+            print(f"note            : {info['fallback']}")
+        for j, reg in enumerate(info["regions"], 1):
+            hist = reg["info"].get("history") or []
+            ident = (f", identity {hist[0]['cos_id']:.3f} -> {hist[-1]['cos_id']:.3f}"
+                     if hist and "cos_id" in hist[0] else "")
+            print(f"  region {j}: box {reg['box']}, worked at {reg['info'].get('working_size')}{ident}")
+        print(f"output size     : {info['output_size']}")
+    print(f"L-inf           : {info['linf_255']:.2f}/255 (budget {cfg.eps_grey_levels}/255)")
+    print(f"time            : {info['seconds']} s")
     print(f"saved           : {out}")
 
-    report = metric_report(
-        protector.working_image(img), result.image, device=device, with_lpips=not args.no_lpips
-    )
-    _print_report("quality vs working-size original:", report)
-    print("note: 'does the edit fail?' is measured in Phase 5, not here.\n")
+    report = metric_report(reference, result.image, device=device, with_lpips=not args.no_lpips)
+    _print_report("quality vs original:", report)
+    print("Post the PNG. Test it on the AI service you care about with `photoshield score`.\n")
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    from .score import format_rows, score_images, summary_line
+
+    labels: dict[str, Path] = {}
+    for p in map(Path, args.images):
+        label = p.name if p.name not in labels else str(p)
+        labels[label] = p
+    baseline = None
+    if args.baseline:
+        b = Path(args.baseline)
+        if b.name not in labels:
+            labels[b.name] = b
+        baseline = b.name
+    try:
+        rows = score_images(args.source, labels, baseline=baseline)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"\nface match to {args.source} (ArcFace cosine; >=0.40 same person, <0.25 different)\n")
+    print(format_rows(rows))
+    line = summary_line(rows, baseline)
+    if line:
+        print(f"\n{line}")
+    print()
     return 0
 
 
@@ -172,25 +277,40 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="photoshield", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="command", required=True)
 
-    r = sub.add_parser("protect", help="add a perturbation and save a protected PNG")
-    r.add_argument("image")
-    r.add_argument("-o", "--output", help="output PNG (default: <name>_protected.png)")
-    r.add_argument("--eps-255", type=int, default=4, choices=range(1, 33), metavar="{1..32}",
-                   help="L-inf budget in grey levels; 4 = invisible, 8 = strongest allowed")
-    r.add_argument("--steps", type=int, default=50, help="PGD iterations (50-100)")
-    r.add_argument("--size", type=int, default=512, help="working long side (256 for CPU)")
+    r = sub.add_parser("protect", help="protect one or more photos (files or folders)")
+    r.add_argument("image", nargs="+", help="photo(s) or folder(s) of photos")
+    r.add_argument("-o", "--output", help="output PNG for one input, or an output folder")
+    r.add_argument("--preset", choices=("invisible", "balanced", "strong"),
+                   help="invisible = 4/255; balanced = 8/255 + EOT; strong = 16/255 + EOT "
+                        "(visible texture, best chance against unknown AI). Default: invisible")
+    r.add_argument("--eps-255", type=int, default=None, choices=range(1, 33), metavar="{1..32}",
+                   help="L-inf budget in grey levels (overrides the preset)")
+    r.add_argument("--steps", type=int, default=None, help="PGD iterations (overrides the preset)")
+    r.add_argument("--size", type=int, default=None,
+                   help="max working side per face crop (default 256 on CPU, 512 on GPU)")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--device", default="auto")
     r.add_argument("--no-lpips", action="store_true", help="skip LPIPS in the report")
-    r.add_argument("--w-identity", type=float, default=ProtectConfig().w_identity,
-                   help="weight of the ArcFace identity term (needs a face; 0 = off)")
+    r.add_argument("--w-identity", type=float, default=None,
+                   help="weight of the ArcFace identity term (overrides the preset; 0 = off)")
     r.add_argument("-q", "--quiet", action="store_true", help="no per-step logging")
-    r.add_argument("--eot-k", type=int, default=0, metavar="K",
-                   help="EOT: average gradient over K random augmented views (0=off, 4=recommended)")
+    r.add_argument("--eot-k", type=int, default=None, metavar="K",
+                   help="EOT: average gradient over K augmented views (overrides the preset)")
     r.add_argument("--target", choices=("none", "gray", "pattern"), default="none",
                    help="latent objective: none = push away from the photo, gray/pattern = "
                         "pull toward a target image (PhotoGuard/Mist style)")
+    r.add_argument("--context", type=float, default=2.0,
+                   help="face crop side / face size (default 2.0)")
+    r.add_argument("--max-faces", type=int, default=5, help="protect at most this many faces")
+    r.add_argument("--whole-image", action="store_true",
+                   help="research mode: attack the whole photo at --size and save at that size")
     r.set_defaults(func=cmd_protect)
+
+    s = sub.add_parser("score", help="score AI edits (Gemini, ChatGPT...) against your face")
+    s.add_argument("source", help="your original photo")
+    s.add_argument("images", nargs="+", help="AI results to score")
+    s.add_argument("--baseline", help="the AI result of the UNPROTECTED photo (to compute the drop)")
+    s.set_defaults(func=cmd_score)
 
     c = sub.add_parser("check-face", help="detect the face and save the 112x112 aligned crop")
     c.add_argument("image")

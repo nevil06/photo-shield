@@ -144,41 +144,51 @@ def ui_kwargs() -> dict:
 
 def protect_image(
     image: Image.Image | None,
+    preset: str,
+    size: int,
+    full_res: bool,
     eps_255: int,
     steps: int,
-    size: int,
     w_identity: float,
     eot_k: int,
+    use_custom: bool,
 ):
     """Gradio callback. Returns (protected, amplified perturbation, PNG path, report)."""
+    import gradio as gr
+
     if image is None:
-        raise ValueError("upload a photo first")
-    from .protect.pgd_engine import PGDProtector
-
-    device = resolve_device("auto")
-    cfg = ProtectConfig(
-        eps=int(eps_255) / 255.0,
-        steps=int(steps),
-        size=int(size),
-        device=device,
-        w_identity=float(w_identity),
-        eot_k=int(eot_k),
-    )
-    protector = PGDProtector(cfg)
-    image = image.convert("RGB")
-    try:
-        result = protector(image)
-    except ValueError as e:  # e.g. w_identity > 0 but no face found: show it in the UI
-        import gradio as gr
-
-        raise gr.Error(str(e)) from e
-
-    work = protector.working_image(image)
-    report = metric_report(work, result.image, device=device, with_lpips=True)
-
-    # Perturbation x20 around grey: makes the invisible noise visible for the demo.
+        raise gr.Error("Upload a photo first.")
+    from .config import preset_config
     from .data import to_pil
 
+    device = resolve_device("auto")
+    if use_custom:
+        cfg = ProtectConfig(
+            eps=int(eps_255) / 255.0, steps=int(steps), size=int(size), device=device,
+            w_identity=float(w_identity), eot_k=int(eot_k),
+        )
+    else:
+        cfg = preset_config(preset, size=int(size), device=device)
+    image = image.convert("RGB")
+    try:
+        if full_res:
+            from .protect.face_region import FaceRegionProtector
+
+            protector = FaceRegionProtector(cfg, progress=(lambda m: gr.Info(m)))
+            result = protector(image)
+            reference = image
+        else:
+            from .protect.pgd_engine import PGDProtector
+
+            protector = PGDProtector(cfg)
+            result = protector(image)
+            reference = protector.working_image(image)
+    except ValueError as e:  # e.g. w_identity > 0 but no face found: show it in the UI
+        raise gr.Error(str(e)) from e
+
+    report = metric_report(reference, result.image, device=device, with_lpips=True)
+
+    # Perturbation x20 around grey: makes the invisible noise visible for the demo.
     amp = to_pil((0.5 + result.delta * 20).clamp(0, 1))
 
     out = Path(tempfile.mkdtemp(prefix="photoshield_")) / "protected.png"
@@ -188,24 +198,71 @@ def protect_image(
     lines = [
         "| metric | value |",
         "|---|---|",
+        f"| settings | {'custom' if use_custom else preset}: {cfg.eps_grey_levels}/255, "
+        f"{cfg.steps} steps, EOT {cfg.eot_k}, identity {cfg.w_identity:g} |",
         f"| device | {info['device']} |",
-        f"| working size | {info['working_size']} |",
+        f"| output size | {result.image.size[0]}x{result.image.size[1]} |",
         f"| time | {info['seconds']} s |",
-        f"| L-inf | {info['linf_255']:.2f}/255 (budget {int(eps_255)}/255) |",
-        f"| latent distance | {info['loss_start']:.4f} → {info['loss_end']:.4f} |",
+        f"| L-inf | {info['linf_255']:.2f}/255 (budget {cfg.eps_grey_levels}/255) |",
         f"| PSNR | {report['psnr_db']:.2f} dB |",
         f"| SSIM | {report['ssim']:.4f} |",
         f"| LPIPS | {report['lpips']:.4f} |",
     ]
-    hist = info["history"]
-    if w_identity > 0 and hist and "cos_id" in hist[0]:
-        lines.append(f"| identity cos (VAE proxy) | {hist[0]['cos_id']:.4f} → {hist[-1]['cos_id']:.4f} |")
+    if full_res:
+        lines.append(f"| faces protected | {info['faces_protected']} of {info['faces_detected']} detected |")
+        for j, reg in enumerate(info["regions"], 1):
+            hist = reg["info"].get("history") or []
+            if hist and "cos_id" in hist[0]:
+                lines.append(f"| face {j} identity (VAE proxy) | {hist[0]['cos_id']:.3f} → {hist[-1]['cos_id']:.3f} |")
+        if info["fallback"]:
+            lines.append(f"| note | {info['fallback']} |")
+    else:
+        hist = info["history"]
+        if hist and "cos_id" in hist[0]:
+            lines.append(f"| identity (VAE proxy) | {hist[0]['cos_id']:.4f} → {hist[-1]['cos_id']:.4f} |")
     lines.append("")
     lines.append(
-        "Higher latent distance / lower identity cosine = stronger proxy effect. "
-        "This is **not** proof that a given editor fails; see Phase 5 results."
+        "Lower identity = stronger effect on the open-model proxy. This is **not** proof "
+        "that Gemini or ChatGPT will fail: test it in the **Test an AI result** tab."
     )
     return result.image, amp, str(out), "\n".join(lines)
+
+
+def score_edits(source, edit_original, edit_protected):
+    """Gradio callback for the scoring tab."""
+    import gradio as gr
+
+    from .score import format_rows, score_images, summary_line
+
+    if source is None or edit_protected is None:
+        raise gr.Error("Upload at least your original photo and the AI result of the protected photo.")
+    images = {}
+    if edit_original is not None:
+        images["AI edit of original"] = edit_original.convert("RGB")
+    images["AI edit of protected"] = edit_protected.convert("RGB")
+    baseline = "AI edit of original" if edit_original is not None else None
+    try:
+        rows = score_images(source.convert("RGB"), images, baseline=baseline)
+    except ValueError as e:
+        raise gr.Error(str(e)) from e
+    text = format_rows(rows)
+    line = summary_line(rows, baseline)
+    return text + ("\n\n" + line if line else "") + (
+        "\n\nArcFace cosine to your face: ≥ 0.40 same person, 0.25–0.40 borderline, "
+        "< 0.25 different person. Repeat with 3+ prompts before trusting one result."
+    )
+
+
+SCORE_HELP = """
+**How to test a service such as Gemini or ChatGPT**
+
+1. Open a new chat, upload your **original** photo with a prompt such as *"make this person a woman"*. Save the result.
+2. Open another new chat, upload the **protected** PNG with **exactly the same prompt**. Save the result.
+3. Upload all three images here.
+
+The protection worked on that service only if the edit of the original still matches you
+and the edit of the protected photo clearly does not.
+"""
 
 
 def build_app():
@@ -213,33 +270,56 @@ def build_app():
 
     cpu = resolve_device("auto") == "cpu"
     chip = (
-        '<span class="ps-chip" title="No GPU detected: defaults are reduced. Expect 1-10 minutes.">'
-        "<b>CPU</b> · 256 px · 30 steps · 1-10 min</span>"
+        '<span class="ps-chip" title="No GPU detected: each face takes several minutes.">'
+        "<b>CPU</b> · 256 px faces · 5-30 min</span>"
         if cpu
-        else '<span class="ps-chip"><b>GPU</b> · 512 px · 100 steps</span>'
+        else '<span class="ps-chip"><b>GPU</b> · 512 px faces</span>'
     )
+    from .config import PRESET_HELP
+
+    preset_md = "\n".join(f"- **{k}**: {v}" for k, v in PRESET_HELP.items())
     with gr.Blocks(title="PhotoShield") as demo:
         gr.HTML(
             f'<header id="ps-header">{LOGO_SVG}<div><div class="ps-word">Photo<em>Shield</em></div>'
-            '<div class="ps-tag">Add an imperceptible perturbation to your own photo before posting it.</div></div>'
+            '<div class="ps-tag">Protect the faces in your own photos before posting them.</div></div>'
             f'<div class="ps-spacer"></div>{chip}{TOGGLE_HTML}</header>'
         )
         gr.Markdown(DISCLAIMER, elem_id="ps-note")
-        with gr.Row():
-            with gr.Column():
-                inp = gr.Image(type="pil", label="Your photo")
-                eps = gr.Slider(2, 16, value=4, step=1, label="Budget eps (grey levels /255)")
-                steps = gr.Slider(10, 200, value=30 if cpu else 100, step=10, label="PGD steps")
-                size = gr.Radio([256, 384, 512], value=256 if cpu else 512, label="Working size (long side, px)")
-                w_id = gr.Slider(0, 10, value=0, step=0.5, label="Identity weight (needs a visible face; slow on CPU)")
-                eot = gr.Slider(0, 8, value=0, step=1, label="EOT samples (robustness to JPEG/resize; slower)")
-                btn = gr.Button("Protect", variant="primary", elem_id="ps-protect")
-            with gr.Column():
-                out_img = gr.Image(type="pil", label="Protected (download PNG below)")
-                amp = gr.Image(type="pil", label="Perturbation ×20 (for visualisation only)")
-                file = gr.File(label="Download protected PNG")
-                report = gr.Markdown(elem_id="ps-report")
-        btn.click(protect_image, [inp, eps, steps, size, w_id, eot], [out_img, amp, file, report])
+        with gr.Tab("Protect"):
+            with gr.Row():
+                with gr.Column():
+                    inp = gr.Image(type="pil", label="Your photo")
+                    preset = gr.Radio(["invisible", "balanced", "strong"], value="invisible", label="Strength")
+                    gr.Markdown(preset_md, elem_id="ps-note")
+                    full_res = gr.Checkbox(value=True, label="Protect faces at full resolution (recommended)")
+                    size = gr.Radio([256, 384, 512], value=256 if cpu else 512,
+                                    label="Max working size per face (px)")
+                    with gr.Accordion("Custom settings", open=False):
+                        use_custom = gr.Checkbox(value=False, label="Use these instead of the preset")
+                        eps = gr.Slider(2, 32, value=4, step=1, label="Budget eps (grey levels /255)")
+                        steps = gr.Slider(10, 200, value=40, step=10, label="PGD steps")
+                        w_id = gr.Slider(0, 10, value=2, step=0.5, label="Identity weight (needs a visible face)")
+                        eot = gr.Slider(0, 8, value=0, step=1, label="EOT samples (robustness to JPEG/resize; slower)")
+                    btn = gr.Button("Protect", variant="primary", elem_id="ps-protect")
+                with gr.Column():
+                    out_img = gr.Image(type="pil", label="Protected (download PNG below)")
+                    amp = gr.Image(type="pil", label="Perturbation ×20 (for visualisation only)")
+                    file = gr.File(label="Download protected PNG")
+                    report = gr.Markdown(elem_id="ps-report")
+            btn.click(
+                protect_image,
+                [inp, preset, size, full_res, eps, steps, w_id, eot, use_custom],
+                [out_img, amp, file, report],
+            )
+        with gr.Tab("Test an AI result"):
+            gr.Markdown(SCORE_HELP)
+            with gr.Row():
+                src = gr.Image(type="pil", label="Your original photo")
+                e_orig = gr.Image(type="pil", label="AI edit of the ORIGINAL")
+                e_prot = gr.Image(type="pil", label="AI edit of the PROTECTED photo")
+            sbtn = gr.Button("Score", variant="primary")
+            sres = gr.Markdown(elem_id="ps-report")
+            sbtn.click(score_edits, [src, e_orig, e_prot], [sres])
 
     # Gradio 6 applies theme/css/js at launch(); bake them in so callers such as
     # the Colab notebook's `build_app().launch(share=True)` get the same look.

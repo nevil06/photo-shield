@@ -70,11 +70,11 @@ class PGDProtector(Protector):
             terms["lpips"] = (LPIPSTerm(device=self.device), self.cfg.w_lpips)
 
         if self.cfg.w_identity > 0:
-            from ..models.arcface import IdentityModel
+            from ..models.arcface import get_identity_model
 
             from .losses import IdentityLoss
 
-            ident = IdentityModel(device=self.device, torch_embedder=True)
+            ident = get_identity_model(device=self.device, torch_embedder=True)
             theta = ident.alignment_theta(img)
             if theta is None:
                 raise ValueError(
@@ -95,10 +95,11 @@ class PGDProtector(Protector):
 
         self.loss_fn = CombinedLoss(terms)
         if self.cfg.eot_k > 0:
-            from .transforms import EOTWrapper
+            from .transforms import DEFAULT_TRANSFORMS, GEOMETRY_SAFE_TRANSFORMS, EOTWrapper
 
             self.loss_fn = EOTWrapper(
                 self.loss_fn,
+                transforms=GEOMETRY_SAFE_TRANSFORMS if self.cfg.w_identity > 0 else DEFAULT_TRANSFORMS,
                 k=self.cfg.eot_k,
                 seed=self.cfg.seed,
             )

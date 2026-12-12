@@ -93,3 +93,30 @@ class ProtectConfig:
         d = asdict(self)
         d["alpha"] = self.alpha
         return d
+
+
+# ---------------------------------------------------------------- presets
+# Product presets. All use the identity term (w_identity=2, the measured best
+# trade-off in Phase 3) and work on the face crop, so CPU runs stay in minutes.
+# Bigger eps = stronger and more likely to transfer to models we never saw
+# (Gemini, ChatGPT), but visible: 4/255 is invisible, 8/255 shows as faint
+# grain on flat skin, 16/255 is visible texture up close.
+# EOT (eot_k) makes the change survive JPEG/resize, at k x the runtime.
+PRESETS: dict[str, dict] = {
+    "invisible": dict(eps=4 / 255, steps=40, w_identity=2.0, eot_k=0),
+    "balanced": dict(eps=8 / 255, steps=50, w_identity=2.0, eot_k=2),
+    "strong": dict(eps=16 / 255, steps=60, w_identity=2.0, eot_k=2),
+}
+PRESET_HELP = {
+    "invisible": "4/255, no EOT. Invisible; weakest; does not survive JPEG well.",
+    "balanced": "8/255, EOT x2. Faint grain on close look; survives JPEG/resize better.",
+    "strong": "16/255, EOT x2. Visible texture; best chance against unknown AI models.",
+}
+
+
+def preset_config(name: str, **overrides) -> ProtectConfig:
+    """ProtectConfig for a preset; any keyword (size, device, steps...) overrides it."""
+    if name not in PRESETS:
+        raise ValueError(f"unknown preset {name!r}; choose from {', '.join(PRESETS)}")
+    params = {**PRESETS[name], **{k: v for k, v in overrides.items() if v is not None}}
+    return ProtectConfig(**params)

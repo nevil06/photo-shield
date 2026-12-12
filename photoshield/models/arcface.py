@@ -342,3 +342,15 @@ class IdentityModel:
             return None
         M = umeyama_similarity(face["kps"], ARCFACE_TEMPLATE[: len(face["kps"])])
         return affine_theta(M, img.size, out_size)
+
+
+_MODEL_CACHE: dict[tuple, IdentityModel] = {}
+
+
+def get_identity_model(device: str = "cpu", torch_embedder: bool = False) -> IdentityModel:
+    """Load once per (device, embedder kind). The torch conversion of the 174 MB
+    ONNX takes seconds, and a multi-face photo or a batch would repeat it."""
+    key = (str(device), bool(torch_embedder))
+    if key not in _MODEL_CACHE:
+        _MODEL_CACHE[key] = IdentityModel(device=device, torch_embedder=torch_embedder)
+    return _MODEL_CACHE[key]

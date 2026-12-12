@@ -318,6 +318,14 @@ DEFAULT_TRANSFORMS: list[Callable] = [
     random_crop_pad,
 ]
 
+# The identity term samples the face through a fixed landmark-aligned theta.
+# A random crop moves the face away from those landmarks, so with identity on
+# we only use transforms that keep the geometry: JPEG and resize-and-back.
+GEOMETRY_SAFE_TRANSFORMS: list[Callable] = [
+    random_jpeg,
+    random_resize_back,
+]
+
 
 class EOTWrapper:
     """Wraps any loss_fn to average its gradient over K random augmentations.
@@ -359,9 +367,13 @@ class EOTWrapper:
         total_parts: dict[str, float] = {}
 
         for _ in range(self.k):
-            # Apply the same random augmentation to both x and x_adv so the
-            # latent reference (E(x)) and the perturbed image see the same crop.
-            x_aug     = self._augment(x.detach())       # ref image: no grad needed
+            # Apply the SAME random augmentation to x and x_adv: replay the
+            # generator state so both draws are identical. Without this, terms
+            # that compare x with x_adv (LPIPS) compared two different crops /
+            # JPEG qualities and penalised the augmentation, not the perturbation.
+            state = self._rng.get_state()
+            x_aug = self._augment(x.detach())           # ref image: no grad needed
+            self._rng.set_state(state)
             x_adv_aug = self._augment(x_adv)            # perturbed: gradients flow
 
             loss, parts = self.loss_fn(x_aug, x_adv_aug)

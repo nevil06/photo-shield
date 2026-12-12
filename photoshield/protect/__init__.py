@@ -5,6 +5,7 @@ Phase 1 ships the interface (`base.py`); Phase 2 adds `pgd_engine.py` +
 """
 
 from .base import ProtectResult, Protector
+from .face_region import FaceRegionProtector
 from .pgd_engine import PGDProtector
 
-__all__ = ["Protector", "ProtectResult", "PGDProtector"]
+__all__ = ["Protector", "ProtectResult", "PGDProtector", "FaceRegionProtector"]
