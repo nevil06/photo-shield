@@ -112,12 +112,20 @@ def load_editor(kind: str, device: str):
     # because fp16 matmuls on CPU are slow or unsupported.
     dtype = torch.float16 if device == "cuda" else torch.float32
     kwargs = dict(torch_dtype=dtype, variant="fp16", safety_checker=None, requires_safety_checker=False)
-    if kind == "img2img":
-        pipe = StableDiffusionImg2ImgPipeline.from_pretrained(MODEL_IDS[kind], **kwargs)
-    elif kind == "ip2p":
-        pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(MODEL_IDS[kind], **kwargs)
-    else:
-        raise ValueError(f"unknown editor {kind!r}; choose img2img or ip2p")
+    from .models.registry import HF_MODELS, ModelMissingError, missing_hint, pinned_revision
+
+    if kind == "ip2p":
+        kwargs["revision"] = pinned_revision("ip2p")
+    try:
+        if kind == "img2img":
+            pipe = StableDiffusionImg2ImgPipeline.from_pretrained(MODEL_IDS[kind], **kwargs)
+        elif kind == "ip2p":
+            pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(MODEL_IDS[kind], **kwargs)
+        else:
+            raise ValueError(f"unknown editor {kind!r}; choose img2img or ip2p")
+    except OSError as exc:
+        hint = missing_hint(kind) if kind in HF_MODELS else f"download {MODEL_IDS[kind]} first"
+        raise ModelMissingError(f"{hint}\nunderlying error: {exc}") from exc
     pipe = pipe.to(device)
     pipe.set_progress_bar_config(disable=True)
     return pipe

@@ -1,0 +1,109 @@
+{
+  "ip2p": {
+    "files": {
+      "feature_extractor/preprocessor_config.json": {
+        "bytes": 518,
+        "sha256": "4db495644e3e5bd8fcac52f70e7fc0b413c911086021acf73ac30e5911166e95"
+      },
+      "model_index.json": {
+        "bytes": 616,
+        "sha256": "4ccaf9b31f00937caf1c61578c497b53d63131a830fc08f812b2b55d86c9855e"
+      },
+      "safety_checker/config.json": {
+        "bytes": 4905,
+        "sha256": "ac5df0deccb5e8e47e4327d8c5ed1d55dfa4afbc3dafb1fa2ab5969addf1702f"
+      },
+      "safety_checker/model.fp16.safetensors": {
+        "bytes": 608018440,
+        "sha256": "08902f19b1cfebd7c989f152fc0507bef6898c706a91d666509383122324b511"
+      },
+      "scheduler/scheduler_config.json": {
+        "bytes": 569,
+        "sha256": "81fe3f35ef35556fed140f94a61fbefcb3982cbd771686014c9be00435c3bbcc"
+      },
+      "text_encoder/config.json": {
+        "bytes": 617,
+        "sha256": "c90121fab17b226c98ae813c1778add7edbdcbdcf7ceaff7aa197fdf8c8a6b3a"
+      },
+      "text_encoder/model.fp16.safetensors": {
+        "bytes": 246144864,
+        "sha256": "77795e2023adcf39bc29a884661950380bd093cf0750a966d473d1718dc9ef4e"
+      },
+      "tokenizer/merges.txt": {
+        "bytes": 524619,
+        "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"
+      },
+      "tokenizer/special_tokens_map.json": {
+        "bytes": 472,
+        "sha256": "c4864a9376a8401918425bed71fc14fc0e81f9b59ec45c1cf96cccb2df508eac"
+      },
+      "tokenizer/tokenizer_config.json": {
+        "bytes": 806,
+        "sha256": "00439066fcba73de57644cf41e4e3b9f2dbb09d7f3fc2005898ba52399045882"
+      },
+      "tokenizer/vocab.json": {
+        "bytes": 1059962,
+        "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349"
+      },
+      "unet/config.json": {
+        "bytes": 1021,
+        "sha256": "f6c4ea486da4d813c389de1fc405fcb64139ca18f0729733dc177dad17854347"
+      },
+      "unet/diffusion_pytorch_model.fp16.safetensors": {
+        "bytes": 1719148344,
+        "sha256": "0d6bbc0a95dd125196d327a660b43d24c56f433eb30d2776f1327fb86bd38f78"
+      },
+      "vae/config.json": {
+        "bytes": 553,
+        "sha256": "46621c584ebe6666853057a58a4a60047f18f8b83a16cf4603e8359a91e485f6"
+      },
+      "vae/diffusion_pytorch_model.fp16.safetensors": {
+        "bytes": 167335342,
+        "sha256": "4fbcf0ebe55a0984f5a5e00d8c4521d52359af7229bb4d81890039d2aa16dd7c"
+      }
+    },
+    "repo": "timbrooks/instruct-pix2pix",
+    "revision": "31519b5cb02a7fd89b906d88731cd4d6a7bbf88d",
+    "total_bytes": 2742241648
+  },
+  "local": {
+    "arcface_r50": {
+      "bytes": 174383860,
+      "file": "weights/buffalo_l/w600k_r50.onnx",
+      "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"
+    },
+    "yunet": {
+      "bytes": 232589,
+      "file": "weights/face_detection_yunet_2023mar.onnx",
+      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    }
+  },
+  "lpips": {
+    "files": {
+      "alexnet-owt-7be5be79.pth": {
+        "bytes": 244408911,
+        "sha256": "7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02"
+      },
+      "lpips_v0.1_alex.pth": {
+        "bytes": 6009,
+        "sha256": "df73285e35b22355a2df87cdb6b70b343713b667eddbda73e1977e0c860835c0"
+      }
+    },
+    "source": "torchvision AlexNet_Weights.IMAGENET1K_V1 + lpips 0.1 alex heads"
+  },
+  "vae": {
+    "files": {
+      "config.json": {
+        "bytes": 547,
+        "sha256": "92d3dfb746fca211a2c9e019e285f8597412211728dce3c5bcf4eda0f2d62e7e"
+      },
+      "diffusion_pytorch_model.safetensors": {
+        "bytes": 334643276,
+        "sha256": "a1d993488569e928462932c8c38a0760b874d166399b14414135bd9c42df5815"
+      }
+    },
+    "repo": "stabilityai/sd-vae-ft-mse",
+    "revision": "31f26fdeee1355a5c34592e401dd41e45d25a493",
+    "total_bytes": 334643823
+  }
+}

@@ -42,6 +42,7 @@ class PGDProtector(Protector):
         self.loss_fn = loss_fn
         self.verbose = verbose
         self._model: SDVAE | None = None
+        self._shared_encoder = None  # set by _build_loss; cleared after every step
 
     # ------------------------------------------------------------ setup
     def _build_loss(self, img: Image.Image):
@@ -54,18 +55,22 @@ class PGDProtector(Protector):
         if self.loss_fn is not None:  # injected (tests, ablations)
             return self.loss_fn
 
-        from .losses import CombinedLoss, LatentLoss, LPIPSTerm, target_image
+        from .losses import CombinedLoss, LatentLoss, LPIPSTerm, SharedEncoder, target_image
 
         if self._model is None:
             from ..models.vae import load_vae
 
             self._model = load_vae(device=self.device)
 
+        # One encoder pass per step, shared by the latent and identity terms.
+        encode = SharedEncoder(self._model.encode)
+        self._shared_encoder = encode
+
         target = None
         if self.cfg.latent_target != "none":
             w, h = img.size
             target = target_image(self.cfg.latent_target, h, w)
-        terms: dict = {"latent": (LatentLoss(self._model.encode, target=target), self.cfg.w_latent)}
+        terms: dict = {"latent": (LatentLoss(encode, target=target), self.cfg.w_latent)}
         if self.cfg.w_lpips > 0:
             terms["lpips"] = (LPIPSTerm(device=self.device), self.cfg.w_lpips)
 
@@ -85,8 +90,9 @@ class PGDProtector(Protector):
                 IdentityLoss(
                     embed=ident.embedder,
                     theta=theta,
-                    encode=self._model.encode,
+                    encode=encode,
                     decode=self._model.decode,
+                    lowpass=self.cfg.id_lowpass,
                 ),
                 self.cfg.w_identity,
             )
@@ -142,16 +148,38 @@ class PGDProtector(Protector):
         history: list[dict] = []
         log_every = max(1, self.cfg.steps // 5)
 
+        dct_mode = self.cfg.domain == "dct"
+        if dct_mode:
+            from .dct import coeffs_to_delta, delta_to_coeffs, frequency_mask
+
+            fmask = frequency_mask(device=x.device).to(x.dtype)
+            coef = torch.zeros(*x.shape[:2], x.shape[2] // 8, x.shape[3] // 8, 8, 8,
+                               dtype=x.dtype, device=x.device)
+
         for step in range(self.cfg.steps):
-            d = delta.clone().requires_grad_(True)  # fresh leaf each step
+            if dct_mode:
+                c = coef.clone().requires_grad_(True)
+                d = coeffs_to_delta(c, fmask)
+            else:
+                d = delta.clone().requires_grad_(True)  # fresh leaf each step
             x_adv = (x + d).clamp(0.0, 1.0)
             loss, parts = loss_fn(x, x_adv)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}; lower alpha/eps")
-            grad = torch.autograd.grad(loss, d)[0]
+            grad = torch.autograd.grad(loss, c if dct_mode else d)[0]
+            if self._shared_encoder is not None:
+                self._shared_encoder.clear()  # free this step's graph now
 
             with torch.no_grad():  # in-place on a leaf is only legal without grad mode
-                delta = (delta - alpha * grad.sign()).clamp(-eps, eps)
+                if dct_mode:
+                    # sign step on the coefficients, then PROJECT in pixel space and
+                    # re-derive the coefficients from the projected delta
+                    coef = coef - alpha * grad.sign() * fmask
+                    delta = coeffs_to_delta(coef, fmask).clamp(-eps, eps)
+                    coef = delta_to_coeffs(delta) * fmask
+                    delta = coeffs_to_delta(coef, fmask).clamp(-eps, eps)
+                else:
+                    delta = (delta - alpha * grad.sign()).clamp(-eps, eps)
 
             history.append({"step": step, **{k: float(v) for k, v in parts.items()}})
             if self.verbose and (step % log_every == 0 or step == self.cfg.steps - 1):

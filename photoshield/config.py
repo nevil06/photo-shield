@@ -64,8 +64,23 @@ class ProtectConfig:
     # Latent objective: "none" = untargeted (push away from E(x)); "gray" /
     # "pattern" = targeted (pull toward E(target)), as in PhotoGuard / Mist.
     latent_target: str = "none"
+    # Experimental: "pixel" = classic sign-PGD on pixels (default, measured);
+    # "dct" = optimise low/mid-frequency 8x8 YCbCr DCT coefficients
+    # (DCT-Shield idea, ICCV 2025). Same pixel L-inf budget either way.
+    domain: str = "pixel"
+    # Identity term on a low-passed face: the aligned 112 px face of the VAE
+    # round-trip is downscaled to this many pixels (antialiased) and back before
+    # ArcFace sees it. 0 = off. Why: without it the optimiser can lower the
+    # ArcFace score with a fine pattern that fools ArcFace itself; a held-out
+    # recogniser (FaceNet) showed that (docs/RESULTS.md). A low-passed view
+    # forces changes in coarse facial structure, which an editor reproduces.
+    id_lowpass: int = 0
 
     def __post_init__(self) -> None:
+        if self.id_lowpass and not 16 <= self.id_lowpass < 112:
+            raise ValueError("id_lowpass must be 0 (off) or in [16, 112)")
+        if self.domain not in ("pixel", "dct"):
+            raise ValueError("domain must be 'pixel' or 'dct'")
         if self.latent_target not in ("none", "gray", "pattern"):
             raise ValueError("latent_target must be one of none, gray, pattern")
         if not 0 < self.eps <= 32 / 255:
@@ -102,15 +117,19 @@ class ProtectConfig:
 # (Gemini, ChatGPT), but visible: 4/255 is invisible, 8/255 shows as faint
 # grain on flat skin, 16/255 is visible texture up close.
 # EOT (eot_k) makes the change survive JPEG/resize, at k x the runtime.
+# id_lowpass=56: ArcFace sees a low-passed face, so the attack cannot win by
+# fooling ArcFace alone. Measured for `invisible` against InstructPix2Pix with a
+# held-out FaceNet (docs/RESULTS.md); for balanced/strong it is applied for the
+# same reason but not yet measured against an editor.
 PRESETS: dict[str, dict] = {
-    "invisible": dict(eps=4 / 255, steps=40, w_identity=2.0, eot_k=0),
-    "balanced": dict(eps=8 / 255, steps=50, w_identity=2.0, eot_k=2),
-    "strong": dict(eps=16 / 255, steps=60, w_identity=2.0, eot_k=2),
+    "invisible": dict(eps=4 / 255, steps=40, w_identity=2.0, eot_k=0, id_lowpass=56),
+    "balanced": dict(eps=8 / 255, steps=50, w_identity=2.0, eot_k=2, id_lowpass=56),
+    "strong": dict(eps=16 / 255, steps=60, w_identity=2.0, eot_k=2, id_lowpass=56),
 }
 PRESET_HELP = {
-    "invisible": "4/255, no EOT. Invisible; weakest; does not survive JPEG well.",
-    "balanced": "8/255, EOT x2. Faint grain on close look; survives JPEG/resize better.",
-    "strong": "16/255, EOT x2. Visible texture; best chance against unknown AI models.",
+    "invisible": "4/255. Invisible. Measured against an open AI editor; JPEG re-compression weakens it.",
+    "balanced": "8/255 + JPEG/resize hardening (EOT x2). Faint grain; ~2x slower. Not yet measured against an editor.",
+    "strong": "16/255 + EOT x2. Visible texture. Not yet measured against an editor.",
 }
 
 

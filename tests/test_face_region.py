@@ -204,7 +204,7 @@ def _solid(v):
 def test_score_images_verdicts_and_drop():
     import numpy as np
 
-    from photoshield.score import score_images, summary_line
+    from photoshield.score import assess, score_images, summary_line
 
     model = StubModel({
         1: np.array([1.0, 0.0]),            # source
@@ -214,11 +214,13 @@ def test_score_images_verdicts_and_drop():
     rows = score_images(_solid(1), {"orig": _solid(2), "prot": _solid(3), "none": _solid(9)},
                         baseline="orig", model=model)
     by = {r["label"]: r for r in rows}
+    assert by["source (self)"]["cos_to_source"] == pytest.approx(1.0)
     assert by["orig"]["verdict"] == "same person"
     assert by["prot"]["verdict"] == "different person"
     assert by["none"]["verdict"] == "no face found" and by["none"]["drop_vs_baseline"] is None
     assert by["prot"]["drop_vs_baseline"] == pytest.approx(by["orig"]["cos_to_source"])
-    assert "worked" in summary_line(rows, "orig")
+    assert assess(rows, "orig")[0] == "protection effective"
+    assert "effective" in summary_line(rows, "orig")
 
 
 def test_score_rejects_source_without_face():
@@ -226,3 +228,24 @@ def test_score_rejects_source_without_face():
 
     with pytest.raises(ValueError):
         score_images(_solid(9), {"a": _solid(1)}, model=StubModel({}))
+
+
+def test_match_percent_and_table_column():
+    from photoshield.score import format_rows, match_percent
+
+    assert match_percent(None) is None
+    assert match_percent(-0.3) == 0
+    assert match_percent(0.929) == 93
+    assert match_percent(1.2) == 100
+    table = format_rows([{"label": "a", "cos_to_source": 0.5, "verdict": "same person", "n_faces": 1}])
+    assert "| face match |" in table and "| 50% |" in table
+
+
+def test_cli_defaults_use_lowpass_identity_and_flag_overrides_it():
+    from photoshield.cli import _protect_config, build_parser
+
+    p = build_parser()
+    cfg = _protect_config(p.parse_args(["protect", "x.png"]), "cpu")
+    assert cfg.id_lowpass == 56 and cfg.w_identity > 0
+    assert _protect_config(p.parse_args(["protect", "x.png", "--preset", "strong"]), "cpu").id_lowpass == 56
+    assert _protect_config(p.parse_args(["protect", "x.png", "--id-lowpass", "0"]), "cpu").id_lowpass == 0

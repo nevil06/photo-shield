@@ -58,21 +58,23 @@ def _protect_config(args: argparse.Namespace, device: str) -> ProtectConfig:
     """Preset values, then any flag the user typed on top."""
     from .config import PRESETS, preset_config
 
-    size = args.size or (512 if device != "cpu" else 256)
+    size = args.size or 512  # crops up to 512 px are attacked at native resolution
     explicit = dict(
         eps=args.eps_255 / 255.0 if args.eps_255 is not None else None,
         steps=args.steps,
         w_identity=args.w_identity,
         eot_k=args.eot_k,
+        id_lowpass=args.id_lowpass,
     )
     if args.preset:
         return preset_config(args.preset, size=size, seed=args.seed, device=device,
-                             latent_target=args.target, **explicit)
+                             latent_target=args.target, domain=args.domain, **explicit)
     base = {**PRESETS["invisible"]} if not args.whole_image else dict(
         eps=4 / 255, steps=50, w_identity=0.0, eot_k=0
     )
     base.update({k: v for k, v in explicit.items() if v is not None})
-    return ProtectConfig(size=size, seed=args.seed, device=device, latent_target=args.target, **base)
+    return ProtectConfig(size=size, seed=args.seed, device=device, latent_target=args.target,
+                         domain=args.domain, **base)
 
 
 def cmd_protect(args: argparse.Namespace) -> int:
@@ -87,6 +89,10 @@ def cmd_protect(args: argparse.Namespace) -> int:
     inputs = _collect_inputs(args.image)
     if args.output and len(inputs) > 1 and Path(args.output).suffix:
         raise SystemExit("error: with several inputs, -o must be a folder")
+    if args.output and len(inputs) == 1 and Path(args.output).suffix and \
+            Path(args.output).suffix.lower() != ".png":
+        raise SystemExit("error: the protected image is always saved as PNG (lossless); "
+                         "JPEG would weaken the perturbation. Use a .png output name.")
 
     mode = "whole image (working size)" if args.whole_image else "faces, full resolution"
     print(f"config: eps={cfg.eps_grey_levels}/255 steps={cfg.steps} size={cfg.size} "
@@ -94,14 +100,27 @@ def cmd_protect(args: argparse.Namespace) -> int:
     print(f"mode  : {mode}" + (f", preset {args.preset}" if args.preset else ""))
 
     failures = 0
+    used: set[Path] = set()
     for i, path in enumerate(inputs, 1):
         if len(inputs) > 1:
             print(f"\n[{i}/{len(inputs)}] {path}")
+        out = _output_path(path, args, len(inputs))
+        n = 2
+        while out.resolve() in used:  # two inputs with the same name -> a/x.jpg, b/x.jpg
+            out = out.with_name(f"{path.stem}_protected_{n}.png")
+            n += 1
+        used.add(out.resolve())
+        if out.resolve() == path.resolve():
+            failures += 1
+            print(f"error: {path}: output would overwrite the original; choose another -o", file=sys.stderr)
+            continue
         try:
-            _protect_one(path, args, cfg, device, len(inputs))
-        except (ValueError, RuntimeError) as exc:
+            _protect_one(path, args, cfg, device, out)
+        except (ValueError, RuntimeError, OSError) as exc:  # OSError: unreadable/corrupt image
             failures += 1
             print(f"error: {path}: {exc}", file=sys.stderr)
+    if failures:
+        print(f"\n{failures} of {len(inputs)} image(s) failed; see errors above.", file=sys.stderr)
     return 1 if failures else 0
 
 
@@ -115,7 +134,7 @@ def _output_path(path: Path, args: argparse.Namespace, n_inputs: int) -> Path:
     return out / name
 
 
-def _protect_one(path: Path, args: argparse.Namespace, cfg: ProtectConfig, device: str, n: int) -> None:
+def _protect_one(path: Path, args: argparse.Namespace, cfg: ProtectConfig, device: str, out: Path) -> None:
     img = load_image(path)
     print(f"input : {path}  {img.size[0]}x{img.size[1]}")
     if args.whole_image:
@@ -134,7 +153,7 @@ def _protect_one(path: Path, args: argparse.Namespace, cfg: ProtectConfig, devic
         result = protector(img)
         reference = img
 
-    out = save_png(result.image, _output_path(path, args, n))
+    out = save_png(result.image, out)
     info = result.info
     if args.whole_image:
         print(f"\nlatent distance : {info['loss_start']:.4f} -> {info['loss_end']:.4f}")
@@ -177,16 +196,17 @@ def cmd_score(args: argparse.Namespace) -> int:
             labels[b.name] = b
         baseline = b.name
     try:
-        rows = score_images(args.source, labels, baseline=baseline)
+        rows = score_images(args.source, labels, baseline=baseline,
+                            protected_source=args.protected_source)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"\nface match to {args.source} (ArcFace cosine; >=0.40 same person, <0.25 different)\n")
+    except (FileNotFoundError, RuntimeError) as exc:  # models missing / unloadable
+        print(f"evaluation unavailable: {exc}", file=sys.stderr)
+        return 3
+    print(f"\nface match to {args.source} (face match = ArcFace cosine as %; >=40% same person, <25% different; not a probability)\n")
     print(format_rows(rows))
-    line = summary_line(rows, baseline)
-    if line:
-        print(f"\n{line}")
-    print()
+    print(f"\n{summary_line(rows, baseline)}\n")
     return 0
 
 
@@ -287,13 +307,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="L-inf budget in grey levels (overrides the preset)")
     r.add_argument("--steps", type=int, default=None, help="PGD iterations (overrides the preset)")
     r.add_argument("--size", type=int, default=None,
-                   help="max working side per face crop (default 256 on CPU, 512 on GPU)")
+                   help="max working side per face crop; crops up to this size are attacked at "
+                        "native resolution (default 512). Smaller = faster but measured much "
+                        "weaker (docs/RESULTS.md)")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--device", default="auto")
     r.add_argument("--no-lpips", action="store_true", help="skip LPIPS in the report")
     r.add_argument("--w-identity", type=float, default=None,
                    help="weight of the ArcFace identity term (overrides the preset; 0 = off)")
     r.add_argument("-q", "--quiet", action="store_true", help="no per-step logging")
+    r.add_argument("--id-lowpass", type=int, default=None, metavar="N",
+                   help="identity term on the face downscaled to N px (default 56 from the "
+                        "preset; 0 = off, the older behaviour that can overfit ArcFace)")
     r.add_argument("--eot-k", type=int, default=None, metavar="K",
                    help="EOT: average gradient over K augmented views (overrides the preset)")
     r.add_argument("--target", choices=("none", "gray", "pattern"), default="none",
@@ -304,12 +329,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-faces", type=int, default=5, help="protect at most this many faces")
     r.add_argument("--whole-image", action="store_true",
                    help="research mode: attack the whole photo at --size and save at that size")
+    r.add_argument("--domain", choices=("pixel", "dct"), default="pixel",
+                   help="EXPERIMENTAL dct: optimise 8x8 YCbCr DCT coefficients (DCT-Shield idea); "
+                        "not validated against editors")
     r.set_defaults(func=cmd_protect)
 
     s = sub.add_parser("score", help="score AI edits (Gemini, ChatGPT...) against your face")
     s.add_argument("source", help="your original photo")
     s.add_argument("images", nargs="+", help="AI results to score")
     s.add_argument("--baseline", help="the AI result of the UNPROTECTED photo (to compute the drop)")
+    s.add_argument("--protected-source", help="your protected photo (checks it still matches you)")
     s.set_defaults(func=cmd_score)
 
     c = sub.add_parser("check-face", help="detect the face and save the 112x112 aligned crop")

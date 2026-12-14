@@ -10,8 +10,12 @@ the same code path as the CLI, so a screenshot of the UI and a CLI log agree.
 from __future__ import annotations
 
 import argparse
+import os
 import tempfile
 from pathlib import Path
+
+# No usage analytics: this app handles faces. Must be set before gradio imports.
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 
 from PIL import Image
 
@@ -108,8 +112,8 @@ def _theme():
         primary_hue=gr.themes.colors.indigo,
         neutral_hue=gr.themes.colors.slate,
         radius_size=gr.themes.sizes.radius_md,
-        font=[gr.themes.GoogleFont("IBM Plex Sans"), "system-ui", "sans-serif"],
-        font_mono=[gr.themes.GoogleFont("IBM Plex Mono"), "ui-monospace", "monospace"],
+        font=["IBM Plex Sans", "Segoe UI", "system-ui", "sans-serif"],
+        font_mono=["IBM Plex Mono", "Consolas", "ui-monospace", "monospace"],
     ).set(
         body_background_fill="#f3f5fa",
         body_background_fill_dark="#0b1020",
@@ -134,12 +138,33 @@ def _theme():
 
 
 def ui_kwargs() -> dict:
-    """theme/css/js/head for `demo.launch(**ui_kwargs())` (Gradio 6 takes them there)."""
-    head = (
-        '<link rel="preconnect" href="https://fonts.googleapis.com">'
-        '<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">'
-    )
-    return {"theme": _theme(), "css": CSS, "js": JS, "head": head}
+    """theme/css/js for `demo.launch(**ui_kwargs())` (Gradio 6 takes them there).
+
+    No web fonts: the page must not contact third-party servers (Google Fonts)
+    while the user is handling their photos. Local font stacks only.
+    """
+    return {"theme": _theme(), "css": CSS, "js": JS}
+
+
+# Protected PNGs for download live here; files older than an hour are removed
+# on each new request so faces do not pile up in %TEMP%.
+_OUT_DIR = Path(tempfile.gettempdir()) / "photoshield_ui"
+_OUT_MAX_AGE_S = 3600
+
+
+def _output_file() -> Path:
+    import time
+    import uuid
+
+    _OUT_DIR.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for old in _OUT_DIR.glob("*.png"):
+        try:
+            if now - old.stat().st_mtime > _OUT_MAX_AGE_S:
+                old.unlink()
+        except OSError:
+            pass
+    return _OUT_DIR / f"protected_{uuid.uuid4().hex[:12]}.png"
 
 
 def protect_image(
@@ -158,7 +183,7 @@ def protect_image(
 
     if image is None:
         raise gr.Error("Upload a photo first.")
-    from .config import preset_config
+    from .config import PRESETS, preset_config
     from .data import to_pil
 
     device = resolve_device("auto")
@@ -166,6 +191,7 @@ def protect_image(
         cfg = ProtectConfig(
             eps=int(eps_255) / 255.0, steps=int(steps), size=int(size), device=device,
             w_identity=float(w_identity), eot_k=int(eot_k),
+            id_lowpass=PRESETS["invisible"]["id_lowpass"],  # same identity view as the presets
         )
     else:
         cfg = preset_config(preset, size=int(size), device=device)
@@ -183,7 +209,7 @@ def protect_image(
             protector = PGDProtector(cfg)
             result = protector(image)
             reference = protector.working_image(image)
-    except ValueError as e:  # e.g. w_identity > 0 but no face found: show it in the UI
+    except (ValueError, RuntimeError, OSError) as e:  # no face, missing model, budget check
         raise gr.Error(str(e)) from e
 
     report = metric_report(reference, result.image, device=device, with_lpips=True)
@@ -191,7 +217,7 @@ def protect_image(
     # Perturbation x20 around grey: makes the invisible noise visible for the demo.
     amp = to_pil((0.5 + result.delta * 20).clamp(0, 1))
 
-    out = Path(tempfile.mkdtemp(prefix="photoshield_")) / "protected.png"
+    out = _output_file()
     save_png(result.image, out)  # PNG: lossless, so the perturbation survives saving
 
     info = result.info
@@ -245,12 +271,40 @@ def score_edits(source, edit_original, edit_protected):
         rows = score_images(source.convert("RGB"), images, baseline=baseline)
     except ValueError as e:
         raise gr.Error(str(e)) from e
+    except (FileNotFoundError, RuntimeError) as e:
+        raise gr.Error(f"Evaluation unavailable: {e}") from e
     text = format_rows(rows)
     line = summary_line(rows, baseline)
-    return text + ("\n\n" + line if line else "") + (
-        "\n\nArcFace cosine to your face: ≥ 0.40 same person, 0.25–0.40 borderline, "
-        "< 0.25 different person. Repeat with 3+ prompts before trusting one result."
+    return text + "\n\n" + line + (
+        "\n\n**Face match** is the ArcFace cosine to your face shown as a percentage "
+        "(not a probability): ≥ 40 % same person, 25–40 % borderline, < 25 % different person. "
+        "Repeat with 3+ prompts before trusting one result."
     )
+
+
+def protect_batch(files, preset: str, size: int):
+    """Gradio callback for the Batch tab: same preset for every file, full resolution.
+    Returns (list of output PNG paths, markdown report). A failed file is reported,
+    never silently dropped."""
+    import gradio as gr
+
+    from .data import load_image
+
+    if not files:
+        raise gr.Error("Upload at least one photo.")
+    outs, lines = [], ["| file | result |", "|---|---|"]
+    for f in files:
+        path = getattr(f, "name", f)
+        name = Path(path).name
+        try:
+            img = load_image(path)
+            _, _, out, report = protect_image(img, preset, size, True, 4, 40, 2, 0, False)
+            outs.append(out)
+            psnr_line = next((ln for ln in report.splitlines() if ln.startswith("| PSNR")), "")
+            lines.append(f"| {name} | saved; {psnr_line.strip('| ').replace(' | ', ' ')} |")
+        except Exception as e:  # noqa: BLE001 - report every failure in the table
+            lines.append(f"| {name} | **FAILED**: {e} |")
+    return outs, "\n".join(lines)
 
 
 SCORE_HELP = """
@@ -271,7 +325,7 @@ def build_app():
     cpu = resolve_device("auto") == "cpu"
     chip = (
         '<span class="ps-chip" title="No GPU detected: each face takes several minutes.">'
-        "<b>CPU</b> · 256 px faces · 5-30 min</span>"
+        "<b>CPU</b> · about 12 min per face</span>"
         if cpu
         else '<span class="ps-chip"><b>GPU</b> · 512 px faces</span>'
     )
@@ -292,7 +346,7 @@ def build_app():
                     preset = gr.Radio(["invisible", "balanced", "strong"], value="invisible", label="Strength")
                     gr.Markdown(preset_md, elem_id="ps-note")
                     full_res = gr.Checkbox(value=True, label="Protect faces at full resolution (recommended)")
-                    size = gr.Radio([256, 384, 512], value=256 if cpu else 512,
+                    size = gr.Radio([256, 384, 512], value=512,
                                     label="Max working size per face (px)")
                     with gr.Accordion("Custom settings", open=False):
                         use_custom = gr.Checkbox(value=False, label="Use these instead of the preset")
@@ -311,6 +365,20 @@ def build_app():
                 [inp, preset, size, full_res, eps, steps, w_id, eot, use_custom],
                 [out_img, amp, file, report],
             )
+        with gr.Tab("Batch"):
+            gr.Markdown("Protect several photos with the same preset (full resolution). "
+                        "On a CPU each face takes several minutes.")
+            with gr.Row():
+                with gr.Column():
+                    bfiles = gr.File(file_count="multiple", file_types=["image"], label="Photos")
+                    bpreset = gr.Radio(["invisible", "balanced", "strong"], value="invisible", label="Strength")
+                    bsize = gr.Radio([256, 384, 512], value=512,
+                                     label="Max working size per face (px)")
+                    bbtn = gr.Button("Protect all", variant="primary")
+                with gr.Column():
+                    bout = gr.File(file_count="multiple", label="Protected PNGs")
+                    brep = gr.Markdown(elem_id="ps-report")
+            bbtn.click(protect_batch, [bfiles, bpreset, bsize], [bout, brep])
         with gr.Tab("Test an AI result"):
             gr.Markdown(SCORE_HELP)
             with gr.Row():
@@ -330,10 +398,15 @@ def build_app():
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="PhotoShield web UI")
-    p.add_argument("--share", action="store_true", help="public gradio link (Colab)")
+    p.add_argument("--share", action="store_true",
+                   help="public gradio link with NO password: anyone with the URL can upload "
+                        "photos to this machine. Colab only.")
     p.add_argument("--port", type=int, default=7860)
     args = p.parse_args(argv)
-    build_app().launch(share=args.share, server_port=args.port)
+    if args.share:
+        print("warning: --share creates a public URL without authentication.")
+    build_app().launch(share=args.share, server_port=args.port, server_name="127.0.0.1"
+                       if not args.share else None)
     return 0
 
 

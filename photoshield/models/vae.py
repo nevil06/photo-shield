@@ -32,9 +32,16 @@ class SDVAE(torch.nn.Module):
         super().__init__()
         from diffusers import AutoencoderKL  # local import: diffusers is heavy
 
+        from .registry import ModelMissingError, missing_hint, pinned_revision
+
         self.model_id = model_id
         self.device = torch.device(device)
-        self.vae = AutoencoderKL.from_pretrained(model_id, torch_dtype=dtype)
+        revision = pinned_revision("vae") if model_id == DEFAULT_VAE_ID else None
+        try:
+            self.vae = AutoencoderKL.from_pretrained(model_id, torch_dtype=dtype, revision=revision)
+        except OSError as exc:  # diffusers raises OSError for missing/offline files
+            raise ModelMissingError(f"{missing_hint('vae')}\nunderlying error: {exc}") from exc
+        self.revision = revision
         self.vae.requires_grad_(False)  # we never train the VAE, only differentiate through it
         # Recompute activations in backward instead of storing them. Measured at
         # 512 px (encode+decode, fwd+bwd, CPU): peak RAM 9.8 GB -> 6.0 GB, same

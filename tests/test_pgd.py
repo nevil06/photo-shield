@@ -187,3 +187,84 @@ def test_targeted_attack_moves_latent_toward_target():
 def test_config_rejects_unknown_target():
     with pytest.raises(ValueError):
         ProtectConfig(latent_target="noise")
+
+
+def test_shared_encoder_runs_once_per_input_and_keeps_gradients_identical():
+    """Latent + identity terms share one encoder pass; the gradient must not change."""
+    import torch
+
+    from photoshield.protect.losses import CombinedLoss, IdentityLoss, LatentLoss, SharedEncoder
+
+    torch.manual_seed(0)
+    conv = torch.nn.Conv2d(3, 4, 8, stride=8)
+    up = torch.nn.ConvTranspose2d(4, 3, 8, stride=8)
+    calls = {"n": 0}
+
+    def encode(x):
+        calls["n"] += 1
+        return conv(x)
+
+    def decode(z):
+        return torch.sigmoid(up(z))
+
+    def embed(face):
+        v = face.flatten(1)[:, :16]
+        return v / v.norm(dim=-1, keepdim=True)
+
+    theta = torch.tensor([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0]])
+    x = torch.rand(1, 3, 64, 64)
+    d0 = (torch.rand_like(x) - 0.5) * 0.03
+
+    def grad_with(enc):
+        loss_fn = CombinedLoss({
+            "latent": (LatentLoss(enc), 1.0),
+            "identity": (IdentityLoss(embed=embed, theta=theta, encode=enc, decode=decode), 2.0),
+        })
+        loss_fn.prepare(x)
+        d = d0.clone().requires_grad_(True)
+        calls["n"] = 0
+        loss, _ = loss_fn(x, (x + d).clamp(0, 1))
+        n = calls["n"]
+        return torch.autograd.grad(loss, d)[0], n
+
+    g_plain, n_plain = grad_with(encode)
+    shared = SharedEncoder(encode)
+    g_shared, n_shared = grad_with(shared)
+    assert n_plain == 2 and n_shared == 1
+    assert torch.allclose(g_plain, g_shared, atol=1e-7)
+    shared.clear()
+    assert shared._last is None
+
+
+
+def test_identity_lowpass_removes_fine_patterns_and_keeps_gradients():
+    import pytest
+    import torch
+
+    from photoshield.config import ProtectConfig
+    from photoshield.protect.losses import IdentityLoss
+
+    with pytest.raises(ValueError):
+        ProtectConfig(id_lowpass=8)
+    with pytest.raises(ValueError):
+        ProtectConfig(id_lowpass=112)
+    assert ProtectConfig(id_lowpass=56).id_lowpass == 56
+
+    seen = {}
+
+    def embed(face):
+        seen["face"] = face
+        v = face.flatten(1)[:, :64]
+        return v / v.norm(dim=-1, keepdim=True)
+
+    theta = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    x = torch.full((1, 3, 112, 112), 0.5)
+    checker = ((torch.arange(112)[:, None] + torch.arange(112)[None, :]) % 2).float() * 0.02 - 0.01
+    xa = (x + checker).requires_grad_(True)
+    L = IdentityLoss(embed=embed, theta=theta, lowpass=28)
+    L.prepare(x)
+    loss, _ = L(x, xa)
+    # a 1-px checkerboard (the kind of pattern that fools one recogniser) is gone
+    assert seen["face"].std() < 1e-3
+    assert torch.autograd.grad(loss, xa)[0].abs().sum() > 0
+    assert "lowpass=28" in repr(L)

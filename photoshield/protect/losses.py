@@ -24,6 +24,40 @@ def latent_rms(z: torch.Tensor, z0: torch.Tensor) -> torch.Tensor:
     return (z - z0).pow(2).mean().sqrt()
 
 
+class SharedEncoder:
+    """Run the VAE encoder once per input tensor, even when several terms need it.
+
+    `LatentLoss` and `IdentityLoss` both encode the same `x_adv` every PGD step
+    (`CombinedLoss` and `EOTWrapper` pass the identical tensor object to every
+    term). The encoder forward+backward is ~3.8 s per step for a 360 px face on
+    a laptop CPU, so encoding twice wasted roughly a fifth of the runtime.
+
+    The cache holds exactly one entry, keyed by the tensor *object* (not its
+    values) and by grad mode, and keeps a reference to that tensor so its id
+    cannot be reused. Gradients are unchanged: autograd accumulates both terms'
+    contributions through the single shared latent.
+    """
+
+    def __init__(self, encode) -> None:
+        self.encode = encode
+        self._last: tuple | None = None
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        grad = torch.is_grad_enabled()
+        if self._last is not None and self._last[0] is x and self._last[1] == grad:
+            return self._last[2]
+        z = self.encode(x)
+        self._last = (x, grad, z)
+        return z
+
+    def clear(self) -> None:
+        """Drop the cached tensor (and its autograd graph)."""
+        self._last = None
+
+    def __repr__(self) -> str:
+        return f"SharedEncoder({getattr(self.encode, '__qualname__', type(self.encode).__name__)})"
+
+
 LATENT_TARGETS = ("none", "gray", "pattern")
 
 
@@ -225,9 +259,16 @@ class IdentityLoss:
         encode=None,
         decode=None,
         theta=None,
+        lowpass: int = 0,
     ) -> None:
         if (box is None) == (theta is None):
             raise ValueError("pass exactly one of box=(x0,y0,x1,y1) or theta=(2,3)")
+        if lowpass and not 0 < lowpass < size:
+            raise ValueError(f"lowpass must be 0 (off) or in (0, {size})")
+        # 0 = ArcFace sees the aligned face as is. N = downscale it to N px
+        # (antialiased) and back first, so only coarse structure can lower the
+        # score, not a fine pattern that fools this one recogniser.
+        self.lowpass = lowpass
         self.embed = embed
         self.box = box
         self.theta = theta
@@ -244,8 +285,16 @@ class IdentityLoss:
     def _view(self, x: torch.Tensor) -> torch.Tensor:
         y = self._roundtrip(x)
         if self.theta is not None:
-            return align_crop(y, self.theta, self.size)
-        return crop_resize(y, self.box, self.size)
+            face = align_crop(y, self.theta, self.size)
+        else:
+            face = crop_resize(y, self.box, self.size)
+        if self.lowpass:
+            F = torch.nn.functional
+            face = F.interpolate(face, size=(self.lowpass, self.lowpass), mode="bilinear",
+                                 align_corners=False, antialias=True)
+            face = F.interpolate(face, size=(self.size, self.size), mode="bilinear",
+                                 align_corners=False)
+        return face
 
     def prepare(self, x: torch.Tensor) -> None:
         """Reference identity is taken from the *round-tripped original*, not the
@@ -263,4 +312,6 @@ class IdentityLoss:
 
     def __repr__(self) -> str:
         view = "aligned" if self.theta is not None else f"box={self.box}"
-        return f"IdentityLoss({view}, size={self.size}, surrogate={'vae' if self.decode else 'pixel'})"
+        lp = f", lowpass={self.lowpass}" if self.lowpass else ""
+        return (f"IdentityLoss({view}, size={self.size}{lp}, "
+                f"surrogate={'vae' if self.decode else 'pixel'})")

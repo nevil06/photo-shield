@@ -1,128 +1,184 @@
 # PhotoShield
 
-**Status: Phases 1–4 and 6 done; Phase 5 (real-editor evaluation) code done,
-run in progress. The PGD + ArcFace identity loss works on the VAE proxy and is
-measured. No claim yet that a real editor fails: that number comes from
-Phase 5.**
+PhotoShield adds a small, optimised pixel change to **your own** photo before
+you post it. The aim is that an AI image editor ("make her a man", "give him a
+beard", "oil painting") has a harder time keeping the person's identity, while
+the photo you post still looks like you.
 
-PhotoShield is a defensive tool for protecting **your own** photos from AI image
-editing (diffusion img2img / instruction editing such as "make me Ghibli" or
-"swap my gender"). It computes a small, imperceptible adversarial perturbation
-and saves a protected copy you can post instead of the original.
+**There is no guarantee.** Measured results, including where it fails, are in
+[`docs/RESULTS.md`](docs/RESULTS.md). Read them before relying on this tool.
+What was checked in the code is in [`docs/AUDIT.md`](docs/AUDIT.md).
 
-## What it does and does not do
+| Status | |
+|---|---|
+| Verified by real-model runs | protection runs on CPU; budget holds exactly; output keeps the original size; background untouched; quality numbers; InstructPix2Pix edits lose identity vs a noise control, scored with a **held-out** FaceNet the attack never saw (see RESULTS) |
+| Implemented, not validated | `balanced`/`strong` with the v2 identity view, experimental DCT mode, `--target gray/pattern`, multi-face photos with real faces (unit-tested with stubs only) |
+| Tested on closed services (one photo, RESULTS §2) | Gemini: protection does **not** hide the person (refuses the public figure the same way). ChatGPT: edits the protected photo; identity score pending |
 
-- **Does:** target *open* diffusion editors (SD 1.5 img2img, InstructPix2Pix) and
-  measure, with numbers, how much identity similarity drops after an edit.
-- **Does not:** protect against closed APIs (ChatGPT, Gemini, Midjourney), against
-  face-recognition/training-data scraping, or against a determined human who
-  crops and re-encodes. There is no guarantee. See `docs_private/05_results_and_limits.md`
-  once Phase 5 runs.
-- **Ethics:** only use photos you own or have consent/licence for. This is not a
-  tool for evading identity verification.
+## How it works
 
-## Install
-
-```bash
-python -m venv .venv
-# Windows: .\.venv\Scripts\Activate.ps1     Linux/Mac: source .venv/bin/activate
-pip install -r requirements.txt
 ```
+photo ──► detect faces (YuNet) ──► per face: crop (2× face, feathered edges)
+                                       │
+                PGD, sign steps, L-inf ≤ eps, repeated N times:
+                  + push the SD VAE latent away from the original   (editors encode the photo with this VAE)
+                  + push ArcFace identity of the VAE round-trip down (landmark-aligned face,
+                    low-passed to 56 px so it cannot win by fooling ArcFace alone)
+                  − penalise LPIPS (stay invisible)
+                  [EOT: average over random JPEG / resize views]
+                                       │
+       write the change back into the full-size photo ──► protected PNG (same size)
+```
+
+No face found → whole-image latent attack without the identity term, and the
+output says so.
+
+## Install (Windows, CPU is fine)
+
+Python 3.13 is what this was run on (3.10+ should work).
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python scripts\fetch_models.py           # SD VAE (335 MB) + LPIPS AlexNet (233 MB), pinned + hashed
+python scripts\fetch_models.py ip2p      # optional: InstructPix2Pix (2.7 GB) for evaluation
+python scripts\fetch_models.py --verify  # re-hash everything against models.lock.json
+# optional, for honest scoring with a recogniser the attack never saw (~112 MB):
+pip install --no-deps facenet-pytorch==2.6.0   # --no-deps: its torch pin would downgrade torch
+# then put 20180402-114759-vggface2.pt (facenet-pytorch release v2.2.9) in weights\facenet\
+```
+
+ArcFace (`weights/buffalo_l/w600k_r50.onnx`) and YuNet
+(`weights/face_detection_yunet_2023mar.onnx`) live in `weights/` and are
+hashed by the same script. Model revisions and SHA-256 sums are in
+`models.lock.json`. Caches: `HF_HOME` (default `~/.cache/huggingface`) and
+`TORCH_HOME` (default `~/.cache/torch`). After the first download, set
+`$env:HF_HUB_OFFLINE="1"` so nothing contacts the internet.
 
 ## Use
 
-```bash
-python -m pytest -q                       # 68 passed, 3 gated/skipped
-python -m photoshield.cli demo            # smoke test, no photos needed
-python -m photoshield.cli protect me.jpg --eps-255 4 --size 256 --steps 40 --w-identity 2
-python -m photoshield.cli metrics me.jpg me_protected.png
+```powershell
+# one photo, default preset (invisible), every face at native resolution up to 512 px
+python -m photoshield.cli protect me.jpg
+
+# stronger presets
+python -m photoshield.cli protect me.jpg --preset balanced
+python -m photoshield.cli protect me.jpg --preset strong
+
+# a folder (skips *_protected files), output to another folder
+python -m photoshield.cli protect photos\ -o protected\
+
+# web UI on http://127.0.0.1:7860 (Protect / Batch / Test an AI result)
+python -m photoshield.app
 ```
 
-`--w-identity 2` requires a detectable face and downloads `buffalo_l`
-(~350 MB) on first use. It also adds ~2-8 min on CPU. Set it to `0` to keep the
-Phase 2 latent-only attack (no face detection, no ArcFace).
+The output is always a **PNG** at the original size. Do not convert it to
+JPEG yourself; platforms will re-compress anyway, and that weakens the effect
+(measured in RESULTS).
 
-The protected file is written at the working size (512 px long side), not at the
-original resolution — see `docs_private/07_decision_log.md` D13.
+### Presets
 
-Measured on a CPU-only laptop, 256 px, eps 4/255, 40 steps:
-
-| `w_identity` | aligned VAE identity cosine | published-photo cosine | PSNR | LPIPS |
+| preset | max change | JPEG/resize hardening | steps | notes |
 |---|---|---|---|---|
-| 0 (latent only) | 0.6063 | 0.9526 | 38.02 | 0.0023 |
-| 2 | **-0.1133** | 0.9604 | 40.07 | **0.0031** |
-| 10 | **-0.1337** | 0.9551 | 41.21 | 0.0048 |
+| `invisible` | 4/255 | no | 40 | default; the only preset measured against a real editor with the v2 settings |
+| `balanced` | 8/255 | EOT ×2 | 50 | faint grain on close inspection; v1 was **not** stronger than `invisible` (RESULTS §1) |
+| `strong` | 16/255 | EOT ×2 | 60 | visible texture; not measured against an editor |
 
-The aligned VAE cosine collapses while the published photo stays recognizable.
-A random-noise control at the same eps leaves the aligned cosine at 0.9827.
-These identity numbers are **256 px**; 512 px identity is not measured yet
-(CPU cost). **This is a proxy, not proof that an edit fails.** Real SD img2img and
-InstructPix2Pix results are Phase 5 and have not been run yet. The full
-before/after investigation (the first loss was optimising the wrong crop) is in
-`docs_private/05_results_and_limits.md` §3.3–3.4.
+The maximum change per pixel is asserted on the saved file; a violation is a
+crash. Any flag (`--eps-255`, `--steps`, `--eot-k`, `--w-identity`) overrides
+the preset. Visibility and protection numbers per preset are in RESULTS.
 
-### Web UI (Phase 6)
+### CPU time
 
-```bash
-python -m photoshield.app            # http://127.0.0.1:7860
-python -m photoshield.app --share    # temporary public link (Colab)
+Measured on an Intel Core Ultra 7 155H, 16 GB RAM, no GPU: `invisible` on one
+360×360 face takes about **12 minutes** (728 s, 4.5 GB peak RAM). EOT presets
+take roughly 2× longer per step. Keep the laptop plugged in and awake: on
+battery / idle, Windows throttled one run from minutes to hours.
+`--size 256` is faster but measured far weaker; it is not recommended.
+
+## Testing against Gemini / ChatGPT (manual)
+
+PhotoShield cannot call closed services. To test one:
+
+1. In a **new chat**, upload the **original** photo with a prompt, e.g. *"make this person a man"*. Save the result.
+2. In **another new chat**, upload the **protected PNG** with **exactly the same prompt**. Save the result.
+3. Score both:
+
+```powershell
+python -m photoshield.cli score me.jpg edit_original.png edit_protected.png `
+    --baseline edit_original.png --protected-source me_protected.png
 ```
 
-Upload a photo, choose the budget/steps/size, press **Protect**, compare side by
-side (plus a ×20 view of the perturbation), and download the protected **PNG**.
-On a CPU the defaults drop to 256 px / 30 steps.
+The command reports every result's **face match** (ArcFace cosine shown as a
+percentage; not a probability) and one of:
+*protection effective*, *protection ineffective*, *inconclusive*, *face detection
+failed*, *evaluation unavailable*. A refusal or a broken edit is **not** a
+success. Repeat with 3+ prompts. **What leaves your machine:** only the photos
+you upload to those services yourself. Scoring runs locally.
 
-### Evaluate against real editors (Phase 5)
+## Evaluate against an open editor (InstructPix2Pix)
 
-```bash
-python -m photoshield.evaluate --editor img2img \
-    --original me.jpg --protected me_protected.png \
-    --prompt "portrait of the person, detailed, studio lighting" \
-    --steps 20 --strength 0.5 --out-dir results/phase5/img2img
-
-python -m photoshield.evaluate --editor ip2p \
-    --original me.jpg --protected me_protected.png \
-    --prompt "turn this into a Studio Ghibli style painting" \
-    --out-dir results/phase5/ip2p \
-    --postprocess none jpeg75 resize50 crop90
+```powershell
+python scripts\run_editor_eval.py --original me.png `
+    --protected me_protected.png --out results\ip2p --seeds 0 1
 ```
 
-Each run edits the original, the protected photo and a random-noise control
-(same L-inf), after each post-process (none, JPEG q=75, resize 50 %, crop 90 %),
-with the same prompt and seed. It writes `results.csv`, `results.md`,
-`results.json` and every edited PNG to `--out-dir`. First use downloads the fp16
-editor weights (~2.6 GB each). A row only counts when the unprotected edit still
-matches the source face (cosine ≥ 0.5).
+Each prompt edits the original, each protected PNG and a random-noise control
+with the same measured budget. Same seed, steps, guidance. Rows append to
+`edits.jsonl` as they finish (resumable), `summary.md` is rebuilt each time.
+Then score with the held-out recogniser (ArcFace alone overstates the effect):
 
-LPIPS needs a one-time 233 MB trunk download:
-
-```bash
-python -m photoshield.cli fetch-lpips
+```powershell
+python scripts\rescore_heldout.py --original me.png --dir results\ip2p
 ```
+
+## Tests
+
+```powershell
+python -m pytest -q                                   # unit + integration (stubs, no weights)
+$env:PHOTOSHIELD_RUN_ARCFACE=1; $env:PHOTOSHIELD_RUN_LPIPS=1; $env:PHOTOSHIELD_RUN_VAE=1
+python -m pytest -q                                   # + model-backed tests (real weights)
+```
+
+Stub tests check contracts (budget, sizes, files, errors). They are not
+evidence that protection works; `scripts/run_presets.py`,
+`scripts/run_robustness.py` and `scripts/run_editor_eval.py` measure that.
 
 ## Layout
 
 ```
-photoshield/       library (data, metrics, protect/)
-tests/             pytest suite
-assets/samples/    your own test photos (gitignored)
-results/           CSV + markdown from evaluation (gitignored)
-docs_private/      learning notes (gitignored, never committed)
+photoshield/protect/   face_region.py (full-res, multi-face), pgd_engine.py, losses.py,
+                       transforms.py (EOT), dct.py (experimental)
+photoshield/models/    vae.py, arcface.py, registry.py (pinned models), facenet.py (held-out scorer)
+photoshield/           cli.py, app.py, score.py, evaluate.py, metrics.py, data.py, config.py
+scripts/               fetch_models.py, run_presets.py, run_robustness.py, run_editor_eval.py,
+                       rescore_heldout.py, phase3_*/phase5_*
+docs/                  AUDIT.md, RESULTS.md
 ```
 
-## Roadmap
+`assets/samples/`, `results/`, `weights/` and `docs_private/` are gitignored.
 
-| Phase | Scope | Status |
-|---|---|---|
-| 1 | skeleton, I/O, PSNR/SSIM/LPIPS | done |
-| 2 | PGD on the SD VAE encoder + LPIPS penalty | done |
-| 3 | ArcFace identity loss + aligned VAE surrogate | done on VAE proxy; real-editor check pending |
-| 4 | EOT (JPEG/resize/crop/blur) | code + tests present; not measured (paused for Phase 3 verification) |
-| 5 | evaluation vs open editors + CSV | code done; run in progress (results pending) |
-| 6 | Gradio UI | done |
-| 7 | optional DCT perturbation | optional |
+## Limits
+
+- One test face so far (public-domain NASA astronaut photo); no claim of generalisation.
+- ArcFace is both attacked and used for scoring; use the held-out FaceNet numbers (`rescore_heldout.py`) as the evidence.
+- Closed services (Gemini, ChatGPT, Midjourney) are not targeted. Gemini still recognised the person through the protection; research reports ~7-11 % success for this class of method on GPT-Image/Gemini.
+- Strong re-compression, large rescaling, screenshots, printing and re-photographing weaken or remove the change.
+- Research shows purification (noisy upscaling, diffusion re-generation) removes this class of protection ([Hönig et al., ICLR 2025](https://arxiv.org/abs/2406.12027)).
 
 ## Licence / use
 
-For personal photo protection and research/education. You are responsible for
-the images you process and for complying with platform terms.
+Only process photos you own or have consent for. This is not a tool for
+evading identity verification.
+
+## Demo
+
+[![PhotoShield demo: protect a photo, then ask Gemini to edit it (2 min, voice-over)](docs/media/demo_poster.png)](docs/media/photoshield_demo.mp4)
+
+A 2-minute screen recording with voice-over: a fictional, AI-generated portrait
+is edited by Gemini ("turn her into a man"), protected with PhotoShield, and
+edited again with the same prompt in a new chat. Gemini still makes the edit
+(face match 62 % → 55 %), which is the honest result against closed models; the
+measured effect against open-source editors is in [`docs/RESULTS.md`](docs/RESULTS.md).
+Click the image to play the video.

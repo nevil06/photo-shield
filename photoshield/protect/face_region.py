@@ -103,6 +103,31 @@ def detect_faces(image: Image.Image, detector=None) -> list[dict]:
     return sorted(faces, key=lambda f: f["box"][2] * f["box"][3], reverse=True)
 
 
+def feather_mask(
+    height: int, width: int, feather: int, sides: tuple[bool, bool, bool, bool] = (True, True, True, True)
+) -> torch.Tensor:
+    """(1,1,H,W) weights in [0,1]: 1 inside, cosine ramp to 0 over `feather` px.
+
+    `sides` = (left, top, right, bottom): ramp only on edges that lie inside the
+    photo. A crop edge on the photo border needs no ramp (there is no seam).
+    Why: a hard-edged crop leaves a visible square at 8-16/255.
+    """
+    def ramp(n: int, lo: bool, hi: bool) -> torch.Tensor:
+        idx = torch.arange(n, dtype=torch.float32)
+        w = torch.ones(n)
+        if feather <= 0:
+            return w
+        t = lambda d: 0.5 - 0.5 * torch.cos(torch.pi * (d / feather).clamp(0, 1))  # noqa: E731
+        if lo:
+            w = torch.minimum(w, t(idx + 0.5))
+        if hi:
+            w = torch.minimum(w, t(n - idx - 0.5))
+        return w
+
+    left, top, right, bottom = sides
+    return (ramp(height, top, bottom)[:, None] * ramp(width, left, right)[None, :])[None, None]
+
+
 class FaceRegionProtector(Protector):
     """Protect every detected face at (close to) native resolution.
 
@@ -119,6 +144,7 @@ class FaceRegionProtector(Protector):
         *,
         context: float = 2.0,
         max_faces: int = 5,
+        feather: float = 0.08,
         verbose: bool = False,
         inner_factory: Callable[[ProtectConfig], Protector] | None = None,
         detector=None,
@@ -129,6 +155,9 @@ class FaceRegionProtector(Protector):
             raise ValueError("context must be >= 1 (crop at least as large as the face)")
         if max_faces < 1:
             raise ValueError("max_faces must be >= 1")
+        if not 0 <= feather < 0.5:
+            raise ValueError("feather must be in [0, 0.5) (fraction of the crop side)")
+        self.feather = feather
         self.context = context
         self.max_faces = max_faces
         self.verbose = verbose
@@ -222,6 +251,10 @@ class FaceRegionProtector(Protector):
                     f"face {i + 1}/{len(regions)}: crop {x1 - x0}x{y1 - y0} at ({x0},{y0})"
                 )
                 d, sub = self._run_region(image.crop((x0, y0, x1, y1)), self.cfg)
+                if self.feather > 0:
+                    f = max(2, round(self.feather * min(x1 - x0, y1 - y0)))
+                    d = d * feather_mask(y1 - y0, x1 - x0, f,
+                                         (x0 > 0, y0 > 0, x1 < W, y1 < H))
                 free = ~written[..., y0:y1, x0:x1]
                 delta[..., y0:y1, x0:x1] = torch.where(free, d, delta[..., y0:y1, x0:x1])
                 written[..., y0:y1, x0:x1] = True
@@ -232,14 +265,17 @@ class FaceRegionProtector(Protector):
 
         x_adv = (x + delta.clamp(-eps, eps)).clamp(0.0, 1.0)
         # Quantise to uint8 exactly as the saved PNG will be, then measure.
+        # x is uint8/255 and |delta| <= eps = k/255, so rounding cannot exceed k.
         out = to_pil(x_adv)
         eff = to_tensor(out) - x
         linf = float(eff.abs().max())
-        # Rounding to uint8 can add at most half a grey level.
-        if linf > eps + 0.5 / 255 + 1e-6:
+        if linf > eps + 1e-6:
             raise RuntimeError(f"budget violated: linf={linf:.6f} > eps={eps:.6f}")
         info["linf"] = linf
         info["linf_255"] = linf * 255.0
+        changed = eff.abs().amax(dim=1, keepdim=True) > 0
+        info["changed_fraction"] = float(changed.float().mean())
+        info["changed_outside_regions"] = int((changed & ~written).sum()) if regions else None
         info["seconds"] = round(time.perf_counter() - started, 2)
         return ProtectResult(image=out, delta=eff, info=info)
 
